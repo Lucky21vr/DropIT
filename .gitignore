@@ -16,3 +16,9 @@ resumable_queue.json
 .idea/
 Thumbs.db
 Desktop.ini
+
+# Android build artifacts
+apps/android/.gradle/
+apps/android/**/build/
+apps/android/app/src/main/jniLibs/
+apps/android/local.properties

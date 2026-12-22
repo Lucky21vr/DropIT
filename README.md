@@ -48,7 +48,8 @@ DropIT/
 │   └── dropit-core/       # Orchestration, identity persistence, transfer history, settings
 └── apps/
     ├── cli/               # Headless CLI (receive, discover, send, resume)
-    └── desktop/           # Native Rust desktop UI (eframe/egui, blue/white + dark mode)
+    ├── desktop/           # Native Rust desktop UI (eframe/egui, blue/white + dark mode, embedded icon)
+    └── android/           # Kotlin + Jetpack Compose Android app bridged via `crates/dropit-ffi` (JNI)
 ```
 
 ## Quick Start (Once Rust is Installed)
