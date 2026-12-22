@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/branding/dropit_logo_512.png" width="96" alt="DropIT logo" />
+</p>
+
 # DropIT
 
 > **Your files. Your devices. No internet. No cloud. Just transfer.**
@@ -13,7 +17,7 @@ large-file transfer engine.
 
 - **Phase 0 (LocalSend Audit):** Complete — see [docs/LOCALSEND_AUDIT.md](docs/LOCALSEND_AUDIT.md)
 - **Phase 1–6 (Core, Discovery, Security, Resumable Parallel Engine, LocalSend v2.2 Routes, CLI, Desktop UI, QR Pairing, CI):** Implemented in Rust source.
-- **Verification note:** Compiled cleanly with Rust `1.100.1` (`stable-x86_64-pc-windows-gnu`, `D:\Tools`) and **all 9/9 unit + end-to-end integration tests passed** (`cargo test --workspace`), covering mTLS transfer, SHA-256 fingerprint pinning, parallel chunk upload, out-of-order chunk seeking, path traversal rejection, conflict renaming, and partial-transfer resume. Release binaries build to `target/release/dropit-desktop.exe` and `target/release/dropit-cli.exe`. Hardware two-device Wi-Fi/hotspot testing and large-file benchmarks remain to be run.
+- **- **Verification note:** Compiled cleanly with Rust `1.100.1` (`stable-x86_64-pc-windows-gnu`) and **all 9/9 unit + end-to-end integration tests passed** (`cargo test --workspace`), covering mTLS transfer, SHA-256 fingerprint pinning, parallel chunk upload, out-of-order chunk seeking, path traversal rejection, conflict renaming, and partial-transfer resume. Release binaries build to `target/release/dropit-desktop.exe` and `target/release/dropit-cli.exe`. Hardware two-device Wi-Fi/hotspot testing and large-file benchmarks remain to be run.
 
 ## Workspace Layout
 
@@ -23,8 +27,10 @@ DropIT/
 ├── deny.toml
 ├── LICENSE
 ├── THIRD_PARTY_NOTICES.md
+├── assets/
+│   ├── branding/          # DropIT logo (PNG)
+│   └── icons/             # Windows ICO & runtime window icon
 ├── docs/
-│   ├── PROJECT_CONTEXT.md
 │   ├── LOCALSEND_AUDIT.md
 │   ├── ARCHITECTURE.md
 │   ├── NETWORK_PROTOCOL.md
