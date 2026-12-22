@@ -1,0 +1,25 @@
+[package]
+name = "dropit-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dropit-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+dropit-core = { workspace = true }
+dropit-discovery = { workspace = true }
+dropit-network = { workspace = true }
+dropit-protocol = { workspace = true }
+dropit-security = { workspace = true }
+dropit-storage = { workspace = true }
+dropit-transfer = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }

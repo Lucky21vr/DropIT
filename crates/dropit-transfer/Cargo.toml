@@ -1,0 +1,22 @@
+[package]
+name = "dropit-transfer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+bytes = { workspace = true }
+dropit-protocol = { workspace = true }
+dropit-security = { workspace = true }
+dropit-storage = { workspace = true }
+futures-util = { workspace = true }
+mime_guess = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+walkdir = { workspace = true }
