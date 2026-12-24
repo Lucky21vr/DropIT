@@ -12,10 +12,14 @@ private val DropItBlueLight = Color(0xFF60A5FA)
 
 private val DarkColors = darkColorScheme(
     primary = DropItBlueLight,
-    onPrimary = Color(0xFF0A192F),
+    onPrimary = Color.Black,
     secondary = DropItBlue,
-    background = Color(0xFF0F172A),
-    surface = Color(0xFF1E293B),
+    background = Color(0xFF09090B),
+    surface = Color(0xFF141418),
+    surfaceVariant = Color(0xFF1A1A20),
+    onBackground = Color(0xFFF4F4F5),
+    onSurface = Color(0xFFF4F4F5),
+    outline = Color(0xFF24242B),
 )
 
 private val LightColors = lightColorScheme(

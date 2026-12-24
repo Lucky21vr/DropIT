@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 //! DropIT native Rust desktop application (eframe/egui).
-//! Clean blue/white identity with dark mode support (blueprint §13).
+//! Features a true Black & Blue dark theme and a clean Airy Light theme.
 //!
 //! Original DropIT code (Apache License 2.0).
 
@@ -24,13 +24,74 @@ use dropit_transfer::{
     collect_send_items, format_bytes, format_duration, TransferConfig, TransferControl,
     TransferProgressSnapshot,
 };
-use eframe::egui;
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use qrcode::{Color as QrColor, QrCode};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
+
+const ICON_RGBA_64: &[u8] = include_bytes!("../../../assets/icons/dropit_64.rgba");
+
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: Color32,
+    sidebar: Color32,
+    card: Color32,
+    card_subtle: Color32,
+    border: Color32,
+    text: Color32,
+    muted: Color32,
+    accent: Color32,
+    accent_soft: Color32,
+    accent_text: Color32,
+    ok: Color32,
+    ok_soft: Color32,
+    danger: Color32,
+    input: Color32,
+}
+
+impl Palette {
+    fn for_mode(mode: ThemeMode) -> Self {
+        match mode {
+            // True obsidian Black & Blue dark theme
+            ThemeMode::Dark => Self {
+                bg: Color32::from_rgb(9, 9, 11),           // #09090B
+                sidebar: Color32::from_rgb(14, 14, 17),    // #0E0E11
+                card: Color32::from_rgb(20, 20, 24),       // #141418
+                card_subtle: Color32::from_rgb(26, 26, 32),// #1A1A20
+                border: Color32::from_rgb(36, 36, 43),     // #24242B
+                text: Color32::from_rgb(244, 244, 245),    // #F4F4F5
+                muted: Color32::from_rgb(161, 161, 170),   // #A1A1AA
+                accent: Color32::from_rgb(37, 99, 235),    // #2563EB
+                accent_soft: Color32::from_rgba_unmultiplied(37, 99, 235, 52),
+                accent_text: Color32::from_rgb(96, 165, 250), // #60A5FA
+                ok: Color32::from_rgb(16, 185, 129),       // #10B981
+                ok_soft: Color32::from_rgba_unmultiplied(16, 185, 129, 36),
+                danger: Color32::from_rgb(248, 113, 113),  // #F87171
+                input: Color32::from_rgb(10, 10, 13),      // #0A0A0D
+            },
+            // Clean Airy Light theme
+            ThemeMode::Light => Self {
+                bg: Color32::from_rgb(244, 247, 251),      // #F4F7FB
+                sidebar: Color32::from_rgb(255, 255, 255), // #FFFFFF
+                card: Color32::from_rgb(255, 255, 255),    // #FFFFFF
+                card_subtle: Color32::from_rgb(248, 251, 255),
+                border: Color32::from_rgb(226, 232, 240),  // #E2E8F0
+                text: Color32::from_rgb(15, 23, 42),       // #0F172A
+                muted: Color32::from_rgb(100, 116, 139),   // #64748B
+                accent: Color32::from_rgb(37, 99, 235),    // #2563EB
+                accent_soft: Color32::from_rgb(239, 246, 255), // #EFF6FF
+                accent_text: Color32::from_rgb(29, 78, 216),   // #1D4ED8
+                ok: Color32::from_rgb(5, 150, 105),        // #059669
+                ok_soft: Color32::from_rgb(236, 253, 245), // #ECFDF5
+                danger: Color32::from_rgb(220, 38, 38),
+                input: Color32::from_rgb(248, 250, 252),   // #F8FAFC
+            },
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -77,6 +138,7 @@ struct DropItApp {
     active_transfers: HashMap<String, TransferProgressSnapshot>,
     active_controls: HashMap<String, TransferControl>,
     status_banner: String,
+    logo_texture: Option<egui::TextureHandle>,
     qr_texture: Option<egui::TextureHandle>,
     qr_payload: String,
     server_rx: mpsc::Receiver<IncomingRequestEvent>,
@@ -110,7 +172,7 @@ impl DropItApp {
 
         let (server_tx, server_rx) = mpsc::channel(128);
         let (mc_tx, mc_rx) = mpsc::channel(64);
-        let (progress_tx, progress_rx) = mpsc::channel(128);
+        let (progress_tx, progress_rx) = mpsc::channel::<TransferProgressSnapshot>(128);
 
         let bind_addr: SocketAddr = format!("0.0.0.0:{}", settings.listen_port)
             .parse()
@@ -133,8 +195,8 @@ impl DropItApp {
             require_pin: None,
             events_tx: server_tx,
         })) {
-            Ok(handle) => format!("Ready on {} (offline LAN mode)", handle.local_addr),
-            Err(e) => format!("Server failed to start: {e}"),
+            Ok(handle) => format!("Listening on {}", handle.local_addr),
+            Err(e) => format!("Server error: {e}"),
         };
 
         let (mc_stop_tx, rescan_tx) = if settings.discovery_enabled {
@@ -200,6 +262,7 @@ impl DropItApp {
             &identity.fingerprint[..16]
         );
         let qr_texture = build_qr_texture(&cc.egui_ctx, &qr_payload);
+        let logo_texture = build_logo_texture(&cc.egui_ctx);
 
         apply_theme(&cc.egui_ctx, settings.theme);
 
@@ -223,6 +286,7 @@ impl DropItApp {
             active_transfers: HashMap::new(),
             active_controls: HashMap::new(),
             status_banner,
+            logo_texture,
             qr_texture,
             qr_payload,
             server_rx,
@@ -468,13 +532,114 @@ impl DropItApp {
     }
 }
 
+fn card_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(14))
+}
+
+fn primary_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
+            .fill(p.accent)
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(0.0, 32.0)),
+    )
+}
+
+fn soft_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(p.accent_text).strong())
+            .fill(p.accent_soft)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(0.0, 30.0)),
+    )
+}
+
+fn secondary_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(p.text))
+            .fill(p.input)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(0.0, 30.0)),
+    )
+}
+
+fn pill_badge(ui: &mut egui::Ui, bg: Color32, fg: Color32, text: &str) {
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(20))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(fg).small().strong());
+        });
+}
+
+fn nav_item(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    selected: bool,
+    label: &str,
+    badge: Option<usize>,
+) -> bool {
+    let fill = if selected {
+        p.accent_soft
+    } else {
+        Color32::TRANSPARENT
+    };
+    let text_color = if selected { p.accent_text } else { p.text };
+
+    let resp = egui::Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).color(text_color).size(14.0).strong());
+                if let Some(count) = badge.filter(|c| *c > 0) {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        pill_badge(ui, p.accent, Color32::WHITE, &count.to_string());
+                    });
+                }
+            });
+        })
+        .response;
+
+    let clicked = ui
+        .interact(resp.rect, ui.id().with(label), egui::Sense::click())
+        .clicked();
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    clicked
+}
+
+fn build_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    if ICON_RGBA_64.len() != 64 * 64 * 4 {
+        return None;
+    }
+    let pixels: Vec<Color32> = ICON_RGBA_64
+        .chunks_exact(4)
+        .map(|px| Color32::from_rgba_unmultiplied(px[0], px[1], px[2], px[3]))
+        .collect();
+    let img = egui::ColorImage {
+        size: [64, 64],
+        pixels,
+    };
+    Some(ctx.load_texture("dropit_logo", img, egui::TextureOptions::LINEAR))
+}
+
 fn build_qr_texture(ctx: &egui::Context, payload: &str) -> Option<egui::TextureHandle> {
     let code = QrCode::new(payload.as_bytes()).ok()?;
     let width = code.width();
-    let scale = 4usize;
+    let scale = 3usize;
     let quiet = 2usize;
     let side = (width + quiet * 2) * scale;
-    let mut pixels = vec![egui::Color32::WHITE; side * side];
+    let mut pixels = vec![Color32::WHITE; side * side];
 
     for y in 0..width {
         for x in 0..width {
@@ -483,7 +648,7 @@ fn build_qr_texture(ctx: &egui::Context, payload: &str) -> Option<egui::TextureH
                     for dx in 0..scale {
                         let px = (x + quiet) * scale + dx;
                         let py = (y + quiet) * scale + dy;
-                        pixels[py * side + px] = egui::Color32::BLACK;
+                        pixels[py * side + px] = Color32::BLACK;
                     }
                 }
             }
@@ -512,20 +677,46 @@ fn open_in_file_manager(path: &PathBuf) {
 }
 
 fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
+    let p = Palette::for_mode(mode);
     let mut visuals = match mode {
         ThemeMode::Dark => egui::Visuals::dark(),
         ThemeMode::Light => egui::Visuals::light(),
     };
-    let accent = egui::Color32::from_rgb(37, 99, 235);
-    visuals.selection.bg_fill = accent;
-    visuals.hyperlink_color = accent;
+    visuals.panel_fill = p.bg;
+    visuals.window_fill = p.card;
+    visuals.extreme_bg_color = p.input;
+    visuals.faint_bg_color = p.card_subtle;
+    visuals.override_text_color = Some(p.text);
+    visuals.selection.bg_fill = p.accent;
+    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    visuals.hyperlink_color = p.accent_text;
+    visuals.widgets.noninteractive.bg_fill = p.card;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.inactive.bg_fill = p.card_subtle;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.hovered.bg_fill = p.accent_soft;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+    visuals.widgets.active.bg_fill = p.accent;
+    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+
     ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    ctx.set_style(style);
 }
 
 impl eframe::App for DropItApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+
+        let p = Palette::for_mode(self.settings.theme);
+        let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -539,467 +730,886 @@ impl eframe::App for DropItApp {
             self.tab = Tab::Send;
         }
 
+        // Left branded sidebar
         egui::SidePanel::left("nav")
-            .default_width(180.0)
+            .exact_width(214.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.sidebar)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .inner_margin(Margin::same(14)),
+            )
             .show(ctx, |ui| {
-                ui.add_space(10.0);
-                ui.heading(
-                    egui::RichText::new("DropIT").color(egui::Color32::from_rgb(59, 130, 246)),
-                );
-                ui.label(egui::RichText::new("No internet. Just transfer.").small().weak());
-                ui.separator();
-
-                for (tab, label) in [
-                    (Tab::Home, "Home"),
-                    (Tab::Send, "Send"),
-                    (Tab::Receive, "Receive"),
-                    (Tab::Transfers, "Active Transfers"),
-                    (Tab::History, "History"),
-                    (Tab::Settings, "Settings"),
-                ] {
-                    let badge = if tab == Tab::Receive && !self.pending_offers.is_empty() {
-                        format!("{label} ({})", self.pending_offers.len())
-                    } else if tab == Tab::Transfers && !self.resume_queue.tasks.is_empty() {
-                        format!("{label} ({})", self.resume_queue.tasks.len())
-                    } else {
-                        label.to_string()
-                    };
-                    if ui.selectable_label(self.tab == tab, badge).clicked() {
-                        self.tab = tab;
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if let Some(logo) = &self.logo_texture {
+                        ui.image((logo.id(), Vec2::splat(34.0)));
                     }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("DropIT").color(p.text).size(19.0).strong());
+                        ui.label(RichText::new("No internet. Just transfer.").color(p.muted).size(10.5));
+                    });
+                });
+                ui.add_space(16.0);
+
+                if nav_item(ui, &p, self.tab == Tab::Home, "Nearby", None) {
+                    self.tab = Tab::Home;
                 }
+                if nav_item(ui, &p, self.tab == Tab::Send, "Send", None) {
+                    self.tab = Tab::Send;
+                }
+                if nav_item(
+                    ui,
+                    &p,
+                    self.tab == Tab::Receive,
+                    "Receive",
+                    Some(self.pending_offers.len()),
+                ) {
+                    self.tab = Tab::Receive;
+                }
+                if nav_item(
+                    ui,
+                    &p,
+                    self.tab == Tab::Transfers,
+                    "Transfers",
+                    Some(self.resume_queue.tasks.len()),
+                ) {
+                    self.tab = Tab::Transfers;
+                }
+                if nav_item(ui, &p, self.tab == Tab::History, "History", None) {
+                    self.tab = Tab::History;
+                }
+                if nav_item(ui, &p, self.tab == Tab::Settings, "Settings", None) {
+                    self.tab = Tab::Settings;
+                }
+
+                // Bottom device card
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    egui::Frame::new()
+                        .fill(p.card)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                                ui.painter().circle_filled(rect.center(), 4.0, p.ok);
+                                ui.label(
+                                    RichText::new(&self.settings.device_name)
+                                        .color(p.text)
+                                        .size(12.5)
+                                        .strong(),
+                                );
+                            });
+                            let ip = self
+                                .local_ips
+                                .first()
+                                .map(String::as_str)
+                                .unwrap_or("No LAN IP");
+                            ui.label(
+                                RichText::new(format!("{ip}:{}", self.settings.listen_port))
+                                    .color(p.muted)
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                            ui.label(
+                                RichText::new(format!("FP: {}", &self.identity.fingerprint[..12]))
+                                    .color(p.muted)
+                                    .monospace()
+                                    .size(10.5),
+                            );
+                        });
+
+                    ui.add_space(6.0);
+                    let theme_lbl = match self.settings.theme {
+                        ThemeMode::Dark => "Switch to Light",
+                        ThemeMode::Light => "Switch to Black & Blue",
+                    };
+                    if soft_button(ui, &p, theme_lbl).clicked() {
+                        self.settings.theme = match self.settings.theme {
+                            ThemeMode::Dark => ThemeMode::Light,
+                            ThemeMode::Light => ThemeMode::Dark,
+                        };
+                        apply_theme(ctx, self.settings.theme);
+                    }
+                });
             });
 
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(&self.status_banner);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!("FP: {}", &self.identity.fingerprint[..12]))
-                            .small()
-                            .weak(),
-                    );
+        // Bottom minimal status strip
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.sidebar)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .inner_margin(Margin::symmetric(14, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&self.status_banner).color(p.muted).size(12.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Apache-2.0  •  v0.1.0")
+                                .color(p.muted)
+                                .size(11.0),
+                        );
+                    });
                 });
+            });
+
+        // Main panel
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg)
+                    .inner_margin(Margin::same(22)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+                    Tab::Home => self.render_home(ui, &p),
+                    Tab::Send => self.render_send(ui, &p, is_hovering_files),
+                    Tab::Receive => self.render_receive(ui, &p),
+                    Tab::Transfers => self.render_transfers(ui, &p),
+                    Tab::History => self.render_history(ui, &p),
+                    Tab::Settings => self.render_settings(ui, ctx, &p),
+                });
+            });
+    }
+}
+
+impl DropItApp {
+    fn render_home(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Nearby Devices").color(p.text).size(22.0).strong());
+                ui.label(
+                    RichText::new("Automatic discovery over local Wi-Fi or hotspot")
+                        .color(p.muted)
+                        .size(12.5),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if primary_button(ui, p, "Rescan").clicked() {
+                    if let Some(tx) = &self.rescan_tx {
+                        let _ = tx.try_send(());
+                        self.status_banner = "Broadcasting local discovery burst...".to_string();
+                    }
+                }
+                pill_badge(ui, p.ok_soft, p.ok, "Offline LAN Ready");
             });
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
-            Tab::Home => {
+        ui.add_space(16.0);
+
+        if self.peers.is_empty() {
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.add_space(14.0);
+                    ui.label(
+                        RichText::new("Scanning for nearby DropIT / LocalSend devices...")
+                            .color(p.text)
+                            .size(15.0)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Connect both devices to the same Wi-Fi or hotspot, or use manual IP:Port below.",
+                        )
+                        .color(p.muted)
+                        .size(12.5),
+                    );
+                    ui.add_space(14.0);
+                });
+            });
+        } else {
+            let peers: Vec<_> = self.peers.values().cloned().collect();
+            ui.horizontal_wrapped(|ui| {
+                for peer in peers {
+                    card_frame(p).show(ui, |ui| {
+                        ui.set_width(220.0);
+                        ui.horizontal(|ui| {
+                            pill_badge(
+                                ui,
+                                p.ok_soft,
+                                p.ok,
+                                &peer.protocol.as_str().to_ascii_uppercase(),
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(&peer.alias).color(p.text).size(15.0).strong());
+                        ui.label(
+                            RichText::new(format!("{}:{}", peer.host, peer.port))
+                                .color(p.muted)
+                                .monospace()
+                                .size(11.5),
+                        );
+                        ui.add_space(8.0);
+                        if primary_button(ui, p, "Send Files").clicked() {
+                            self.selected_peer_fp = Some(peer.fingerprint.clone());
+                            self.tab = Tab::Send;
+                        }
+                    });
+                }
+            });
+        }
+
+        ui.add_space(16.0);
+
+        // Manual IP fallback + QR pairing side by side
+        ui.columns(2, |cols| {
+            card_frame(p).show(&mut cols[0], |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Manual IP:Port Pairing").color(p.text).size(14.5).strong());
+                ui.label(
+                    RichText::new("Use when multicast discovery is blocked on a hotspot.")
+                        .color(p.muted)
+                        .size(12.0),
+                );
+                ui.add_space(8.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.manual_target)
+                        .hint_text("192.168.1.42:53317")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(8.0);
+                if soft_button(ui, p, "Connect to Address").clicked()
+                    && self.manual_target.contains(':')
+                {
+                    self.selected_peer_fp = None;
+                    self.tab = Tab::Send;
+                }
+            });
+
+            card_frame(p).show(&mut cols[1], |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.heading("Nearby Devices");
-                    if ui.button("Rescan").clicked() {
-                        if let Some(tx) = &self.rescan_tx {
-                            let _ = tx.try_send(());
-                            self.status_banner = "Broadcasting local discovery burst...".to_string();
+                    if let Some(tex) = &self.qr_texture {
+                        egui::Frame::new()
+                            .fill(Color32::WHITE)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.image((tex.id(), Vec2::splat(92.0)));
+                            });
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("QR Pairing").color(p.text).size(14.5).strong());
+                        ui.label(
+                            RichText::new(&self.qr_payload)
+                                .color(p.accent_text)
+                                .monospace()
+                                .size(11.0),
+                        );
+                        ui.label(
+                            RichText::new("Direct LAN endpoint — no cloud relay.")
+                                .color(p.muted)
+                                .size(11.5),
+                        );
+                    });
+                });
+            });
+        });
+    }
+
+    fn render_send(&mut self, ui: &mut egui::Ui, p: &Palette, hovering_files: bool) {
+        ui.label(RichText::new("Send Files & Folders").color(p.text).size(22.0).strong());
+        let dest_label = if let Some(fp) = &self.selected_peer_fp {
+            self.peers
+                .get(fp)
+                .map(|peer| format!("{} ({}:{})", peer.alias, peer.host, peer.port))
+                .unwrap_or_else(|| "None selected".to_string())
+        } else if !self.manual_target.is_empty() {
+            self.manual_target.clone()
+        } else {
+            "None selected — pick a peer from Nearby".to_string()
+        };
+        ui.label(RichText::new(format!("Destination: {dest_label}")).color(p.muted).size(12.5));
+        ui.add_space(14.0);
+
+        // Hero drop zone
+        let zone_stroke = if hovering_files {
+            Stroke::new(2.0_f32, p.accent_text)
+        } else {
+            Stroke::new(1.5_f32, p.border)
+        };
+        let zone_fill = if hovering_files {
+            p.accent_soft
+        } else {
+            p.card
+        };
+        egui::Frame::new()
+            .fill(zone_fill)
+            .stroke(zone_stroke)
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(32))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(if hovering_files {
+                            "Release to add files to DropIT"
+                        } else {
+                            "Drag & drop files or folders here"
+                        })
+                        .color(if hovering_files {
+                            p.accent_text
+                        } else {
+                            p.text
+                        })
+                        .size(16.0)
+                        .strong(),
+                    );
+                    ui.label(
+                        RichText::new("No file-size cap  •  Streams with bounded RAM  •  Resumable")
+                            .color(p.muted)
+                            .size(12.0),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space((ui.available_width() - 250.0).max(0.0) * 0.5);
+                        if primary_button(ui, p, "Browse Files").clicked() {
+                            if let Some(files) = rfd::FileDialog::new().pick_files() {
+                                self.selected_paths.extend(files);
+                            }
+                        }
+                        if soft_button(ui, p, "Add Folder").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                self.selected_paths.push(dir);
+                            }
+                        }
+                    });
+                });
+            });
+
+        ui.add_space(14.0);
+
+        if !self.selected_paths.is_empty() {
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Selected Items ({})", self.selected_paths.len()))
+                            .color(p.text)
+                            .size(14.0)
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if secondary_button(ui, p, "Clear all").clicked() {
+                            self.selected_paths.clear();
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                for path in &self.selected_paths {
+                    egui::Frame::new()
+                        .fill(p.input)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(path.display().to_string())
+                                    .color(p.text)
+                                    .size(12.5),
+                            );
+                        });
+                }
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(fp) = self.selected_peer_fp.clone() {
+                        if let Some(peer) = self.peers.get(&fp).cloned() {
+                            if primary_button(ui, p, "Send Now (Encrypted)").clicked() {
+                                let paths = std::mem::take(&mut self.selected_paths);
+                                self.launch_send(
+                                    Uuid::new_v4().to_string(),
+                                    peer.host,
+                                    peer.port,
+                                    peer.alias,
+                                    peer.protocol,
+                                    Some(peer.fingerprint),
+                                    paths,
+                                    self.settings.chunk_size_bytes,
+                                );
+                            }
+                        }
+                    } else if let Some((host, port_s)) = self.manual_target.rsplit_once(':') {
+                        if let Ok(port) = port_s.parse::<u16>() {
+                            if primary_button(ui, p, "Send Now (Manual)").clicked() {
+                                let paths = std::mem::take(&mut self.selected_paths);
+                                let proto = if self.settings.use_tls {
+                                    ProtocolType::Https
+                                } else {
+                                    ProtocolType::Http
+                                };
+                                self.launch_send(
+                                    Uuid::new_v4().to_string(),
+                                    host.to_string(),
+                                    port,
+                                    self.manual_target.clone(),
+                                    proto,
+                                    None,
+                                    paths,
+                                    self.settings.chunk_size_bytes,
+                                );
+                            }
                         }
                     }
                 });
-                ui.label(format!(
-                    "This device: {}  |  Local IP(s): {}",
-                    self.settings.device_name,
-                    if self.local_ips.is_empty() {
-                        "none".to_string()
-                    } else {
-                        self.local_ips.join(", ")
-                    }
-                ));
-                ui.separator();
+            });
+        }
+    }
 
-                if self.peers.is_empty() {
-                    ui.label("No nearby devices discovered yet.");
-                    ui.label("Join the same Wi-Fi or hotspot, or use manual IP:Port below.");
-                } else {
-                    let peers: Vec<_> = self.peers.values().cloned().collect();
-                    for peer in peers {
-                        ui.group(|ui| {
+    fn render_receive(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Incoming Requests")
+                        .color(p.text)
+                        .size(22.0)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new(format!("Save folder: {}", self.settings.download_dir.display()))
+                        .color(p.muted)
+                        .size(12.0),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for (pol, lbl) in [
+                    (ConflictPolicy::Replace, "Replace"),
+                    (ConflictPolicy::Skip, "Skip"),
+                    (ConflictPolicy::Rename, "Rename"),
+                ] {
+                    let active = self.selected_conflict == pol;
+                    let clicked = if active {
+                        primary_button(ui, p, lbl).clicked()
+                    } else {
+                        secondary_button(ui, p, lbl).clicked()
+                    };
+                    if clicked {
+                        self.selected_conflict = pol;
+                    }
+                }
+                ui.label(RichText::new("If exists:").color(p.muted).size(12.0));
+            });
+        });
+
+        ui.add_space(16.0);
+
+        if self.pending_offers.is_empty() {
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new("Waiting for incoming transfers...")
+                            .color(p.text)
+                            .size(14.5)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new("Accept or decline incoming files here with full approval control.")
+                            .color(p.muted)
+                            .size(12.0),
+                    );
+                    ui.add_space(16.0);
+                });
+            });
+        } else {
+            let offer = self.pending_offers.remove(0);
+            let total: u64 = offer.request.files.iter().map(|f| f.total_size).sum();
+            let mut decision: Option<IncomingApproval> = None;
+
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "From {} ({})",
+                            offer.request.sender.alias, offer.sender_ip
+                        ))
+                        .color(p.text)
+                        .size(15.5)
+                        .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        pill_badge(
+                            ui,
+                            p.accent_soft,
+                            p.accent_text,
+                            &format!("{} file(s) • {}", offer.request.files.len(), format_bytes(total)),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+                for f in &offer.request.files {
+                    egui::Frame::new()
+                        .fill(p.input)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.strong(&peer.alias);
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{}:{} ({})",
-                                            peer.host,
-                                            peer.port,
-                                            peer.protocol.as_str()
-                                        ))
-                                        .small()
-                                        .weak(),
-                                    );
-                                });
+                                ui.label(RichText::new(&f.relative_path).color(p.text).size(12.5));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.button("Select to Send").clicked() {
-                                            self.selected_peer_fp =
-                                                Some(peer.fingerprint.clone());
-                                            self.tab = Tab::Send;
-                                        }
+                                        ui.label(
+                                            RichText::new(format_bytes(f.total_size))
+                                                .color(p.muted)
+                                                .monospace()
+                                                .size(12.0),
+                                        );
                                     },
                                 );
                             });
                         });
-                    }
-                }
-
-                ui.add_space(14.0);
-                ui.separator();
-                ui.label("Manual IP:Port Pairing (fallback when multicast is blocked):");
-                ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut self.manual_target);
-                    if ui.button("Use Address").clicked() && self.manual_target.contains(':') {
-                        self.selected_peer_fp = None;
-                        self.tab = Tab::Send;
-                    }
-                });
-
-                ui.add_space(14.0);
-                if let Some(tex) = &self.qr_texture {
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.image((tex.id(), tex.size_vec2()));
-                            ui.vertical(|ui| {
-                                ui.strong("Pairing QR Code");
-                                ui.label(&self.qr_payload);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Share this endpoint on the same LAN or hotspot.",
-                                    )
-                                    .small()
-                                    .weak(),
-                                );
-                            });
-                        });
-                    });
-                }
-            }
-            Tab::Send => {
-                ui.heading("Send Files & Folders");
-                ui.label("Drag and drop files/folders onto this window or use the buttons below.");
-                ui.horizontal(|ui| {
-                    if ui.button("Add Files...").clicked() {
-                        if let Some(files) = rfd::FileDialog::new().pick_files() {
-                            self.selected_paths.extend(files);
-                        }
-                    }
-                    if ui.button("Add Folder...").clicked() {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            self.selected_paths.push(dir);
-                        }
-                    }
-                    if ui.button("Clear").clicked() {
-                        self.selected_paths.clear();
-                    }
-                });
-                ui.separator();
-                for p in &self.selected_paths {
-                    ui.label(format!("• {}", p.display()));
                 }
                 ui.add_space(12.0);
-
-                if let Some(fp) = self.selected_peer_fp.clone() {
-                    if let Some(peer) = self.peers.get(&fp).cloned() {
-                        ui.label(format!(
-                            "Destination: {} ({}:{})",
-                            peer.alias, peer.host, peer.port
-                        ));
-                        if ui.button("Send Now").clicked() {
-                            let paths = std::mem::take(&mut self.selected_paths);
-                            self.launch_send(
-                                Uuid::new_v4().to_string(),
-                                peer.host,
-                                peer.port,
-                                peer.alias,
-                                peer.protocol,
-                                Some(peer.fingerprint),
-                                paths,
-                                self.settings.chunk_size_bytes,
-                            );
-                        }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary_button(ui, p, "Accept & Save").clicked() {
+                        let ids: HashSet<String> = offer
+                            .request
+                            .files
+                            .iter()
+                            .map(|f| f.file_id.clone())
+                            .collect();
+                        decision = Some(IncomingApproval::Accept {
+                            file_ids: ids,
+                            conflict_policy: self.selected_conflict,
+                        });
                     }
-                } else if let Some((host, port_s)) = self.manual_target.rsplit_once(':') {
-                    if let Ok(port) = port_s.parse::<u16>() {
-                        ui.label(format!("Manual destination: {host}:{port}"));
-                        if ui.button("Send Now (Manual)").clicked() {
-                            let paths = std::mem::take(&mut self.selected_paths);
-                            let proto = if self.settings.use_tls {
-                                ProtocolType::Https
-                            } else {
-                                ProtocolType::Http
-                            };
-                            self.launch_send(
-                                Uuid::new_v4().to_string(),
-                                host.to_string(),
-                                port,
-                                self.manual_target.clone(),
-                                proto,
-                                None,
-                                paths,
-                                self.settings.chunk_size_bytes,
-                            );
-                        }
-                    }
-                } else {
-                    ui.label("Pick a destination device from Home or enter an IP:Port.");
-                }
-            }
-            Tab::Receive => {
-                ui.heading("Incoming Transfer Requests");
-                ui.label(format!("Save folder: {}", self.settings.download_dir.display()));
-                ui.horizontal(|ui| {
-                    ui.label("If file already exists:");
-                    for (pol, lbl) in [
-                        (ConflictPolicy::Rename, "Rename"),
-                        (ConflictPolicy::Skip, "Skip"),
-                        (ConflictPolicy::Replace, "Replace"),
-                    ] {
-                        if ui
-                            .selectable_label(self.selected_conflict == pol, lbl)
-                            .clicked()
-                        {
-                            self.selected_conflict = pol;
-                        }
+                    if secondary_button(ui, p, "Decline").clicked() {
+                        decision = Some(IncomingApproval::Decline);
                     }
                 });
-                ui.separator();
+            });
 
-                if self.pending_offers.is_empty() {
-                    ui.label("Waiting for incoming transfers...");
-                } else {
-                    let offer = self.pending_offers.remove(0);
-                    let total: u64 = offer.request.files.iter().map(|f| f.total_size).sum();
-                    let mut decision: Option<IncomingApproval> = None;
-                    ui.group(|ui| {
-                        ui.strong(format!(
-                            "From: {} ({})",
-                            offer.request.sender.alias, offer.sender_ip
-                        ));
-                        ui.label(format!(
-                            "{} file(s) — {}",
-                            offer.request.files.len(),
-                            format_bytes(total)
-                        ));
-                        for f in &offer.request.files {
-                            ui.label(format!(
-                                "• {} ({})",
-                                f.relative_path,
-                                format_bytes(f.total_size)
-                            ));
-                        }
-                        ui.horizontal(|ui| {
-                            if ui.button("Accept").clicked() {
-                                let ids: HashSet<String> = offer
-                                    .request
-                                    .files
-                                    .iter()
-                                    .map(|f| f.file_id.clone())
-                                    .collect();
-                                decision = Some(IncomingApproval::Accept {
-                                    file_ids: ids,
-                                    conflict_policy: self.selected_conflict,
-                                });
-                            }
-                            if ui.button("Decline").clicked() {
-                                decision = Some(IncomingApproval::Decline);
-                            }
-                        });
-                    });
-                    if let Some(d) = decision {
-                        let _ = offer.decision_tx.send(d);
-                    } else {
-                        self.pending_offers.insert(0, offer);
-                    }
-                }
+            if let Some(d) = decision {
+                let _ = offer.decision_tx.send(d);
+            } else {
+                self.pending_offers.insert(0, offer);
             }
-            Tab::Transfers => {
-                ui.heading("Active Transfers");
-                ui.separator();
+        }
+    }
 
-                if !self.resume_queue.tasks.is_empty() {
-                    ui.strong("Resumable / Interrupted Sends");
-                    let saved = self.resume_queue.tasks.clone();
-                    for t in saved {
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(format!(
-                                    "To {} ({}:{}) — {} ({} file(s))",
-                                    t.target_name,
-                                    t.target_host,
-                                    t.target_port,
-                                    format_bytes(t.total_bytes),
-                                    t.paths.len()
-                                ));
-                                if ui.button("Resume").clicked() {
-                                    self.launch_send(
-                                        t.transfer_id.clone(),
+    fn render_transfers(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.label(RichText::new("Active Transfers").color(p.text).size(22.0).strong());
+        ui.add_space(14.0);
+
+        if !self.resume_queue.tasks.is_empty() {
+            let saved = self.resume_queue.tasks.clone();
+            for t in saved {
+                egui::Frame::new()
+                    .fill(p.accent_soft)
+                    .stroke(Stroke::new(1.0_f32, p.accent))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Interrupted send can resume cleanly")
+                                        .color(p.accent_text)
+                                        .size(13.5)
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "To {} ({}:{})  •  {}  •  {} file(s)",
+                                        t.target_name,
                                         t.target_host,
                                         t.target_port,
-                                        t.target_name,
-                                        t.protocol,
-                                        t.expected_fingerprint,
-                                        t.paths,
-                                        t.chunk_size,
-                                    );
-                                }
-                                if ui.button("Dismiss").clicked() {
-                                    self.resume_queue.remove(&t.transfer_id);
-                                    let _ = self.resume_queue.save(&self.resume_queue_path);
-                                }
+                                        format_bytes(t.total_bytes),
+                                        t.paths.len()
+                                    ))
+                                    .color(p.muted)
+                                    .size(12.0),
+                                );
                             });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if secondary_button(ui, p, "Dismiss").clicked() {
+                                        self.resume_queue.remove(&t.transfer_id);
+                                        let _ = self.resume_queue.save(&self.resume_queue_path);
+                                    }
+                                    if primary_button(ui, p, "Resume Now").clicked() {
+                                        self.launch_send(
+                                            t.transfer_id.clone(),
+                                            t.target_host,
+                                            t.target_port,
+                                            t.target_name,
+                                            t.protocol,
+                                            t.expected_fingerprint,
+                                            t.paths,
+                                            t.chunk_size,
+                                        );
+                                    }
+                                },
+                            );
                         });
-                    }
-                    ui.separator();
-                }
+                    });
+            }
+            ui.add_space(10.0);
+        }
 
-                if self.active_transfers.is_empty() {
-                    ui.label("No active transfers.");
-                } else {
-                    let snaps: Vec<_> = self.active_transfers.values().cloned().collect();
-                    for s in snaps {
-                        let dir = if s.is_upload { "↑" } else { "↓" };
-                        ui.group(|ui| {
-                            ui.strong(format!("{dir} {}", s.file_name));
-                            ui.add(egui::ProgressBar::new(s.fraction()).text(format!(
-                                "{:.1}% — {}/{} @ {}/s ETA {}",
+        if self.active_transfers.is_empty() {
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new("No active transfers right now.")
+                            .color(p.muted)
+                            .size(13.5),
+                    );
+                    ui.add_space(16.0);
+                });
+            });
+        } else {
+            let snaps: Vec<_> = self.active_transfers.values().cloned().collect();
+            for s in snaps {
+                let dir = if s.is_upload { "↑" } else { "↓" };
+                card_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{dir} {}", s.file_name))
+                                .color(p.text)
+                                .size(14.0)
+                                .strong(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}/s  •  ETA {}",
+                                    format_bytes(s.bytes_per_sec as u64),
+                                    s.eta_seconds
+                                        .map(format_duration)
+                                        .unwrap_or_else(|| "--:--".to_string())
+                                ))
+                                .color(p.accent_text)
+                                .monospace()
+                                .size(12.0),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::ProgressBar::new(s.fraction())
+                            .fill(p.accent)
+                            .desired_height(10.0)
+                            .corner_radius(CornerRadius::same(6)),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{:.1}%  —  {} / {}",
                                 s.fraction() * 100.0,
                                 format_bytes(s.completed_bytes),
-                                format_bytes(s.total_bytes),
-                                format_bytes(s.bytes_per_sec as u64),
-                                s.eta_seconds
-                                    .map(format_duration)
-                                    .unwrap_or_else(|| "--:--".to_string())
-                            )));
-                            if s.is_upload {
-                                if let Some(ctrl) = self.active_controls.get(&s.transfer_id) {
-                                    ui.horizontal(|ui| {
-                                        if ctrl.is_paused() {
-                                            if ui.button("Resume").clicked() {
-                                                ctrl.resume();
-                                            }
-                                        } else if ui.button("Pause").clicked() {
-                                            ctrl.pause();
-                                        }
-                                        if ui.button("Cancel").clicked() {
+                                format_bytes(s.total_bytes)
+                            ))
+                            .color(p.muted)
+                            .monospace()
+                            .size(11.5),
+                        );
+                        if s.is_upload {
+                            if let Some(ctrl) = self.active_controls.get(&s.transfer_id) {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if secondary_button(ui, p, "Cancel").clicked() {
                                             ctrl.cancel();
                                         }
-                                    });
-                                }
+                                        if ctrl.is_paused() {
+                                            if primary_button(ui, p, "Resume").clicked() {
+                                                ctrl.resume();
+                                            }
+                                        } else if soft_button(ui, p, "Pause").clicked() {
+                                            ctrl.pause();
+                                        }
+                                    },
+                                );
                             }
-                            if let Some(err) = &s.error {
-                                ui.colored_label(egui::Color32::LIGHT_RED, err);
-                            }
-                        });
+                        }
+                    });
+                    if let Some(err) = &s.error {
+                        ui.label(RichText::new(err).color(p.danger).size(12.0));
                     }
-                }
+                });
             }
-            Tab::History => {
-                ui.heading("Transfer History");
-                ui.separator();
-                if self.history.entries.is_empty() {
-                    ui.label("No transfers recorded yet.");
-                } else {
-                    for entry in &self.history.entries {
-                        ui.group(|ui| {
-                            let dir = match entry.direction {
-                                TransferDirection::Sent => "Sent",
-                                TransferDirection::Received => "Received",
-                            };
-                            ui.horizontal(|ui| {
-                                ui.strong(format!("[{dir}] {}", entry.file_name));
-                                if let Some(path) = &entry.saved_path {
-                                    if ui.button("Show in Folder").clicked() {
-                                        open_in_file_manager(path);
-                                    }
-                                }
-                            });
-                            ui.label(format!(
-                                "{} — {:?} — {}",
-                                format_bytes(entry.total_bytes),
-                                entry.state,
-                                entry.peer_name
-                            ));
+        }
+    }
+
+    fn render_history(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.label(RichText::new("Transfer History").color(p.text).size(22.0).strong());
+        ui.add_space(14.0);
+
+        if self.history.entries.is_empty() {
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new("No transfers recorded yet.")
+                            .color(p.muted)
+                            .size(13.5),
+                    );
+                    ui.add_space(16.0);
+                });
+            });
+        } else {
+            for entry in &self.history.entries {
+                card_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let dir = match entry.direction {
+                        TransferDirection::Sent => "↑",
+                        TransferDirection::Received => "↓",
+                    };
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!("{dir} {}", entry.file_name))
+                                    .color(p.text)
+                                    .size(14.0)
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  •  {}  •  {:?}",
+                                    format_bytes(entry.total_bytes),
+                                    entry.peer_name,
+                                    entry.state
+                                ))
+                                .color(p.muted)
+                                .size(12.0),
+                            );
                             if let Some(sha) = &entry.sha256 {
                                 ui.label(
-                                    egui::RichText::new(format!("SHA-256: {sha}"))
-                                        .small()
-                                        .weak(),
+                                    RichText::new(format!("SHA-256: {sha}"))
+                                        .color(p.muted)
+                                        .monospace()
+                                        .size(10.5),
                                 );
                             }
                         });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(path) = &entry.saved_path {
+                                if soft_button(ui, p, "Show in Folder").clicked() {
+                                    open_in_file_manager(path);
+                                }
+                            } else if entry.state == TransferState::Completed {
+                                pill_badge(ui, p.ok_soft, p.ok, "Verified");
+                            }
+                        });
+                    });
+                });
+            }
+        }
+    }
+
+    fn render_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
+        ui.label(RichText::new("Settings").color(p.text).size(22.0).strong());
+        ui.add_space(14.0);
+
+        card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Device Name").color(p.muted).size(12.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings.device_name)
+                    .desired_width(320.0),
+            );
+            ui.add_space(10.0);
+
+            ui.label(RichText::new("Download Folder").color(p.muted).size(12.0));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(self.settings.download_dir.display().to_string())
+                        .color(p.text)
+                        .monospace()
+                        .size(12.0),
+                );
+                if soft_button(ui, p, "Browse...").clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.settings.download_dir = dir;
                     }
                 }
-            }
-            Tab::Settings => {
-                ui.heading("Settings");
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Device name:");
-                    ui.text_edit_singleline(&mut self.settings.device_name);
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Download folder:");
-                    ui.label(self.settings.download_dir.display().to_string());
-                    if ui.button("Browse...").clicked() {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            self.settings.download_dir = dir;
-                        }
+            });
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Chunk size:").color(p.muted).size(12.5));
+                for mib in [1u64, 4, 8, 16] {
+                    let bytes = mib * 1024 * 1024;
+                    let clicked = if self.settings.chunk_size_bytes == bytes {
+                        primary_button(ui, p, &format!("{mib} MiB")).clicked()
+                    } else {
+                        secondary_button(ui, p, &format!("{mib} MiB")).clicked()
+                    };
+                    if clicked {
+                        self.settings.chunk_size_bytes = bytes;
                     }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Chunk size:");
-                    for mib in [1u64, 4, 8, 16] {
-                        let bytes = mib * 1024 * 1024;
-                        if ui
-                            .selectable_label(
-                                self.settings.chunk_size_bytes == bytes,
-                                format!("{mib} MiB"),
-                            )
-                            .clicked()
-                        {
-                            self.settings.chunk_size_bytes = bytes;
-                        }
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Parallel chunks:").color(p.muted).size(12.5));
+                for c in [1usize, 2, 4] {
+                    let clicked = if self.settings.max_concurrency == c {
+                        primary_button(ui, p, &format!("{c}")).clicked()
+                    } else {
+                        secondary_button(ui, p, &format!("{c}")).clicked()
+                    };
+                    if clicked {
+                        self.settings.max_concurrency = c;
                     }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Parallel chunks:");
-                    for c in [1usize, 2, 4] {
-                        if ui
-                            .selectable_label(
-                                self.settings.max_concurrency == c,
-                                format!("{c}"),
-                            )
-                            .clicked()
-                        {
-                            self.settings.max_concurrency = c;
-                        }
-                    }
-                });
-                ui.checkbox(&mut self.settings.use_tls, "Require TLS encryption");
-                ui.checkbox(
-                    &mut self.settings.discovery_enabled,
-                    "Enable local UDP multicast discovery",
-                );
-                ui.horizontal(|ui| {
-                    ui.label("Theme:");
-                    if ui
-                        .selectable_label(self.settings.theme == ThemeMode::Light, "Light")
-                        .clicked()
-                    {
-                        self.settings.theme = ThemeMode::Light;
-                        apply_theme(ctx, self.settings.theme);
-                    }
-                    if ui
-                        .selectable_label(self.settings.theme == ThemeMode::Dark, "Dark")
-                        .clicked()
-                    {
-                        self.settings.theme = ThemeMode::Dark;
-                        apply_theme(ctx, self.settings.theme);
-                    }
-                });
-                if ui.button("Save Settings").clicked() {
-                    match self.settings.save(&self.settings_path) {
-                        Ok(()) => self.status_banner = "Settings saved.".to_string(),
-                        Err(e) => self.status_banner = format!("Save failed: {e}"),
-                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.settings.use_tls, "Require TLS encryption");
+            ui.checkbox(
+                &mut self.settings.discovery_enabled,
+                "Enable local UDP multicast discovery",
+            );
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Theme:").color(p.muted).size(12.5));
+                let dark_clicked = if self.settings.theme == ThemeMode::Dark {
+                    primary_button(ui, p, "Black & Blue (Dark)").clicked()
+                } else {
+                    secondary_button(ui, p, "Black & Blue (Dark)").clicked()
+                };
+                if dark_clicked {
+                    self.settings.theme = ThemeMode::Dark;
+                    apply_theme(ctx, self.settings.theme);
+                }
+
+                let light_clicked = if self.settings.theme == ThemeMode::Light {
+                    primary_button(ui, p, "Airy Light").clicked()
+                } else {
+                    secondary_button(ui, p, "Airy Light").clicked()
+                };
+                if light_clicked {
+                    self.settings.theme = ThemeMode::Light;
+                    apply_theme(ctx, self.settings.theme);
+                }
+            });
+
+            ui.add_space(12.0);
+            if primary_button(ui, p, "Save Settings").clicked() {
+                match self.settings.save(&self.settings_path) {
+                    Ok(()) => self.status_banner = "Settings saved.".to_string(),
+                    Err(e) => self.status_banner = format!("Save failed: {e}"),
                 }
             }
         });
@@ -1007,9 +1617,8 @@ impl eframe::App for DropItApp {
 }
 
 fn load_app_icon() -> egui::IconData {
-    const RGBA_64: &[u8] = include_bytes!("../../../assets/icons/dropit_64.rgba");
     egui::IconData {
-        rgba: RGBA_64.to_vec(),
+        rgba: ICON_RGBA_64.to_vec(),
         width: 64,
         height: 64,
     }
@@ -1025,7 +1634,8 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1020.0, 700.0])
+            .with_inner_size([1060.0, 720.0])
+            .with_min_inner_size([840.0, 560.0])
             .with_title("DropIT — Offline Wireless File Transfer")
             .with_icon(std::sync::Arc::new(load_app_icon())),
         ..Default::default()
