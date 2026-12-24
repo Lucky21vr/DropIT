@@ -13,10 +13,10 @@ use dropit_discovery::{
     local_interface_addresses, start_multicast, InterfaceFilter, MulticastConfig, MulticastDevice,
     MulticastEvent,
 };
-use dropit_network::{start_server, IncomingApproval, IncomingRequestEvent, ServerConfig};
+use dropit_network::{start_server, DropItClient, IncomingApproval, IncomingRequestEvent, ServerConfig};
 use dropit_protocol::{
-    DeviceType, ProtocolType, ResumablePrepareRequest, TransferState, DEFAULT_MULTICAST_GROUP,
-    DEFAULT_MULTICAST_GROUP_V6, PROTOCOL_VERSION_V2,
+    DeviceType, ProtocolType, RegisterDtoV2, ResumablePrepareRequest, TransferState,
+    DEFAULT_MULTICAST_GROUP, DEFAULT_MULTICAST_GROUP_V6, PROTOCOL_VERSION_V2,
 };
 use dropit_security::SelfSignedCert;
 use dropit_storage::ConflictPolicy;
@@ -143,8 +143,13 @@ struct DropItApp {
     qr_payload: String,
     server_rx: mpsc::Receiver<IncomingRequestEvent>,
     multicast_rx: mpsc::Receiver<MulticastEvent>,
-    _mc_stop_tx: Option<oneshot::Sender<()>>,
+    mc_tx: mpsc::Sender<MulticastEvent>,
+    mc_stop_tx: Option<oneshot::Sender<()>>,
     rescan_tx: Option<mpsc::Sender<()>>,
+    subnet_peer_rx: mpsc::Receiver<NearbyPeer>,
+    subnet_peer_tx: mpsc::Sender<NearbyPeer>,
+    scanning_subnet: bool,
+    last_ip_check: std::time::Instant,
     progress_tx: mpsc::Sender<TransferProgressSnapshot>,
     progress_rx: mpsc::Receiver<TransferProgressSnapshot>,
 }
@@ -172,6 +177,7 @@ impl DropItApp {
 
         let (server_tx, server_rx) = mpsc::channel(128);
         let (mc_tx, mc_rx) = mpsc::channel(64);
+        let (subnet_peer_tx, subnet_peer_rx) = mpsc::channel(64);
         let (progress_tx, progress_rx) = mpsc::channel::<TransferProgressSnapshot>(128);
 
         let bind_addr: SocketAddr = format!("0.0.0.0:{}", settings.listen_port)
@@ -200,53 +206,14 @@ impl DropItApp {
         };
 
         let (mc_stop_tx, rescan_tx) = if settings.discovery_enabled {
-            let (stop_tx, stop_rx) = oneshot::channel();
-            let (scan_tx, mut scan_rx) = mpsc::channel::<()>(8);
-            let listen_port = settings.listen_port;
-            let mc_device = MulticastDevice {
-                alias: settings.device_name.clone(),
-                version: PROTOCOL_VERSION_V2.to_string(),
-                device_model: Some(std::env::consts::OS.to_string()),
-                device_type: Some(DeviceType::Desktop),
-                fingerprint: identity.fingerprint.clone(),
-                port: listen_port,
-                protocol: if settings.use_tls {
-                    ProtocolType::Https
-                } else {
-                    ProtocolType::Http
-                },
-                download: false,
-            };
-            rt.spawn(async move {
-                if let Ok(handle) = start_multicast(
-                    MulticastConfig {
-                        group: DEFAULT_MULTICAST_GROUP,
-                        group_v6: Some(DEFAULT_MULTICAST_GROUP_V6),
-                        port: listen_port,
-                        interface_filter: InterfaceFilter::default(),
-                        device: mc_device,
-                        event_tx: mc_tx,
-                    },
-                    stop_rx,
-                )
-                .await
-                {
-                    handle.announce().await;
-                    let mut interval =
-                        tokio::time::interval(std::time::Duration::from_secs(30));
-                    loop {
-                        tokio::select! {
-                            _ = interval.tick() => handle.announce().await,
-                            cmd = scan_rx.recv() => {
-                                if cmd.is_none() { break; }
-                                handle.announce().await;
-                            }
-                        }
-                    }
-                    handle.wait_stopped().await;
-                }
-            });
-            (Some(stop_tx), Some(scan_tx))
+            spawn_multicast_task(
+                &rt,
+                settings.device_name.clone(),
+                identity.fingerprint.clone(),
+                settings.listen_port,
+                settings.use_tls,
+                mc_tx.clone(),
+            )
         } else {
             (None, None)
         };
@@ -266,7 +233,7 @@ impl DropItApp {
 
         apply_theme(&cc.egui_ctx, settings.theme);
 
-        Self {
+        let mut app = Self {
             rt,
             tab: Tab::Home,
             settings,
@@ -291,21 +258,187 @@ impl DropItApp {
             qr_payload,
             server_rx,
             multicast_rx: mc_rx,
-            _mc_stop_tx: mc_stop_tx,
+            mc_tx,
+            mc_stop_tx,
             rescan_tx,
+            subnet_peer_rx,
+            subnet_peer_tx,
+            scanning_subnet: false,
+            last_ip_check: std::time::Instant::now(),
             progress_tx,
             progress_rx,
+        };
+        if app.settings.discovery_enabled {
+            app.trigger_subnet_scan();
+        }
+        app
+    }
+
+    fn refresh_network_and_rebind(&mut self, ctx: &egui::Context, force_rebind: bool) {
+        let new_ips: Vec<String> = local_interface_addresses(&InterfaceFilter::default())
+            .map(|ips| ips.into_iter().map(|ip| ip.to_string()).collect())
+            .unwrap_or_default();
+        let changed = new_ips != self.local_ips;
+        if changed || force_rebind {
+            self.local_ips = new_ips;
+            let proto_s = if self.settings.use_tls { "https" } else { "http" };
+            let ip_s = self
+                .local_ips
+                .first()
+                .map(String::as_str)
+                .unwrap_or("127.0.0.1");
+            self.qr_payload = format!(
+                "dropit://{proto_s}/{ip_s}:{}/{}",
+                self.settings.listen_port,
+                &self.identity.fingerprint[..16]
+            );
+            self.qr_texture = build_qr_texture(ctx, &self.qr_payload);
+
+            if self.settings.discovery_enabled {
+                if let Some(old_stop) = self.mc_stop_tx.take() {
+                    let _ = old_stop.send(());
+                }
+                let (new_stop, new_scan) = spawn_multicast_task(
+                    &self.rt,
+                    self.settings.device_name.clone(),
+                    self.identity.fingerprint.clone(),
+                    self.settings.listen_port,
+                    self.settings.use_tls,
+                    self.mc_tx.clone(),
+                );
+                self.mc_stop_tx = new_stop;
+                self.rescan_tx = new_scan;
+            }
+            if changed {
+                self.status_banner = format!("Network changed — now on {ip_s}:{}", self.settings.listen_port);
+            }
+            self.trigger_subnet_scan();
         }
     }
 
+    fn trigger_subnet_scan(&mut self) {
+        let ips = self.local_ips.clone();
+        if ips.is_empty() {
+            return;
+        }
+        let own_fp = self.identity.fingerprint.clone();
+        let identity = self.identity.clone();
+        let alias = self.settings.device_name.clone();
+        let port = self.settings.listen_port;
+        let use_tls = self.settings.use_tls;
+        let peer_tx = self.subnet_peer_tx.clone();
+        self.scanning_subnet = true;
+
+        self.rt.spawn(async move {
+            let protocol = if use_tls {
+                ProtocolType::Https
+            } else {
+                ProtocolType::Http
+            };
+            let register_dto = RegisterDtoV2 {
+                alias,
+                version: PROTOCOL_VERSION_V2.to_string(),
+                device_model: Some(std::env::consts::OS.to_string()),
+                device_type: Some(DeviceType::Desktop),
+                fingerprint: own_fp.clone(),
+                port,
+                protocol,
+                download: false,
+            };
+            let timeout = std::time::Duration::from_millis(500);
+            let client_https = DropItClient::try_new(
+                &identity.private_key_pem,
+                &identity.certificate_pem,
+                None,
+                Some(timeout),
+            )
+            .ok()
+            .map(std::sync::Arc::new);
+            let client_http = DropItClient::try_new_plaintext(Some(timeout))
+                .ok()
+                .map(std::sync::Arc::new);
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(48));
+
+            let mut tasks = tokio::task::JoinSet::new();
+            for ip_str in ips {
+                let Ok(v4) = ip_str.parse::<std::net::Ipv4Addr>() else {
+                    continue;
+                };
+                let [a, b, c, self_last] = v4.octets();
+                for host_last in 1..=254u8 {
+                    if host_last == self_last {
+                        continue;
+                    }
+                    let target = format!("{a}.{b}.{c}.{host_last}");
+                    let dto = register_dto.clone();
+                    let own_fp = own_fp.clone();
+                    let c_https = client_https.clone();
+                    let c_http = client_http.clone();
+                    let peer_tx = peer_tx.clone();
+                    let sem = sem.clone();
+
+                    tasks.spawn(async move {
+                        let Ok(_permit) = sem.acquire_owned().await else {
+                            return;
+                        };
+                        if let Some(cli) = c_https {
+                            if let Ok(resp) = cli
+                                .register(ProtocolType::Https, &target, port, &dto)
+                                .await
+                            {
+                                if resp.fingerprint != own_fp {
+                                    let _ = peer_tx
+                                        .send(NearbyPeer {
+                                            alias: resp.alias,
+                                            host: target,
+                                            port,
+                                            protocol: ProtocolType::Https,
+                                            fingerprint: resp.fingerprint,
+                                        })
+                                        .await;
+                                    return;
+                                }
+                            }
+                        }
+                        if let Some(cli) = c_http {
+                            if let Ok(resp) = cli
+                                .register(ProtocolType::Http, &target, port, &dto)
+                                .await
+                            {
+                                if resp.fingerprint != own_fp {
+                                    let _ = peer_tx
+                                        .send(NearbyPeer {
+                                            alias: resp.alias,
+                                            host: target,
+                                            port,
+                                            protocol: ProtocolType::Http,
+                                            fingerprint: resp.fingerprint,
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            while tasks.join_next().await.is_some() {}
+        });
+    }
+
     fn drain_events(&mut self) {
+        while let Ok(peer) = self.subnet_peer_rx.try_recv() {
+            self.peers.insert(peer.fingerprint.clone(), peer);
+        }
+
         while let Ok(ev) = self.multicast_rx.try_recv() {
             if let MulticastEvent::Discovered { ip, message, .. } = ev {
+                let host = ip.to_string();
+                let fp = message.fingerprint.clone();
                 self.peers.insert(
-                    message.fingerprint.clone(),
+                    fp,
                     NearbyPeer {
                         alias: message.alias,
-                        host: ip.to_string(),
+                        host,
                         port: message.port,
                         protocol: message.protocol,
                         fingerprint: message.fingerprint,
@@ -532,6 +665,61 @@ impl DropItApp {
     }
 }
 
+fn spawn_multicast_task(
+    rt: &tokio::runtime::Runtime,
+    device_name: String,
+    fingerprint: String,
+    listen_port: u16,
+    use_tls: bool,
+    mc_tx: mpsc::Sender<MulticastEvent>,
+) -> (Option<oneshot::Sender<()>>, Option<mpsc::Sender<()>>) {
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let (scan_tx, mut scan_rx) = mpsc::channel::<()>(8);
+    let mc_device = MulticastDevice {
+        alias: device_name,
+        version: PROTOCOL_VERSION_V2.to_string(),
+        device_model: Some(std::env::consts::OS.to_string()),
+        device_type: Some(DeviceType::Desktop),
+        fingerprint,
+        port: listen_port,
+        protocol: if use_tls {
+            ProtocolType::Https
+        } else {
+            ProtocolType::Http
+        },
+        download: false,
+    };
+    rt.spawn(async move {
+        if let Ok(handle) = start_multicast(
+            MulticastConfig {
+                group: DEFAULT_MULTICAST_GROUP,
+                group_v6: Some(DEFAULT_MULTICAST_GROUP_V6),
+                port: listen_port,
+                interface_filter: InterfaceFilter::default(),
+                device: mc_device,
+                event_tx: mc_tx,
+            },
+            stop_rx,
+        )
+        .await
+        {
+            handle.announce().await;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => handle.announce().await,
+                    cmd = scan_rx.recv() => {
+                        if cmd.is_none() { break; }
+                        handle.announce().await;
+                    }
+                }
+            }
+            handle.wait_stopped().await;
+        }
+    });
+    (Some(stop_tx), Some(scan_tx))
+}
+
 fn card_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.card)
@@ -713,6 +901,10 @@ fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
 impl eframe::App for DropItApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+        if self.last_ip_check.elapsed() >= std::time::Duration::from_secs(3) {
+            self.last_ip_check = std::time::Instant::now();
+            self.refresh_network_and_rebind(ctx, false);
+        }
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
 
         let p = Palette::for_mode(self.settings.theme);
@@ -783,7 +975,7 @@ impl eframe::App for DropItApp {
                     self.tab = Tab::Settings;
                 }
 
-                // Bottom device card
+                // Bottom device card (top-down layout so name is on top, FP at bottom)
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     egui::Frame::new()
                         .fill(p.card)
@@ -791,35 +983,37 @@ impl eframe::App for DropItApp {
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::same(10))
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                let (rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                                ui.painter().circle_filled(rect.center(), 4.0, p.ok);
+                            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                                    ui.painter().circle_filled(rect.center(), 4.0, p.ok);
+                                    ui.label(
+                                        RichText::new(&self.settings.device_name)
+                                            .color(p.text)
+                                            .size(12.5)
+                                            .strong(),
+                                    );
+                                });
+                                let ip = self
+                                    .local_ips
+                                    .first()
+                                    .map(String::as_str)
+                                    .unwrap_or("No LAN IP");
                                 ui.label(
-                                    RichText::new(&self.settings.device_name)
-                                        .color(p.text)
-                                        .size(12.5)
-                                        .strong(),
+                                    RichText::new(format!("{ip}:{}", self.settings.listen_port))
+                                        .color(p.muted)
+                                        .monospace()
+                                        .size(11.0),
+                                );
+                                ui.label(
+                                    RichText::new(format!("FP: {}", &self.identity.fingerprint[..12]))
+                                        .color(p.muted)
+                                        .monospace()
+                                        .size(10.5),
                                 );
                             });
-                            let ip = self
-                                .local_ips
-                                .first()
-                                .map(String::as_str)
-                                .unwrap_or("No LAN IP");
-                            ui.label(
-                                RichText::new(format!("{ip}:{}", self.settings.listen_port))
-                                    .color(p.muted)
-                                    .monospace()
-                                    .size(11.0),
-                            );
-                            ui.label(
-                                RichText::new(format!("FP: {}", &self.identity.fingerprint[..12]))
-                                    .color(p.muted)
-                                    .monospace()
-                                    .size(10.5),
-                            );
                         });
 
                     ui.add_space(6.0);
@@ -891,12 +1085,17 @@ impl DropItApp {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if primary_button(ui, p, "Rescan").clicked() {
-                    if let Some(tx) = &self.rescan_tx {
-                        let _ = tx.try_send(());
-                        self.status_banner = "Broadcasting local discovery burst...".to_string();
-                    }
+                    self.refresh_network_and_rebind(ui.ctx(), true);
+                    self.status_banner = "Refreshing Wi-Fi, broadcasting multicast & scanning subnet...".to_string();
                 }
-                pill_badge(ui, p.ok_soft, p.ok, "Offline LAN Ready");
+                ui.add(
+                    egui::Button::new(RichText::new("Offline LAN Ready").color(p.ok).small().strong())
+                        .fill(p.ok_soft)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(20))
+                        .sense(egui::Sense::hover())
+                        .min_size(Vec2::new(0.0, 26.0)),
+                );
             });
         });
 
